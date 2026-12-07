@@ -84,32 +84,47 @@ def ensure_layout(root: Path | None = None) -> Path:
         (base / sub).mkdir(parents=True, exist_ok=True)
     viol = base / VIOLATIONS
     if not viol.exists():
-        viol.write_text("{}\n", encoding="utf-8")
+        atomic_write_text(viol, "{}\n")
     idx = base / INDEX
     if not idx.exists():
         write_json(idx, {"schema": SCHEMA_VERSION, "items": []})
     gitignore = base / ".gitignore"
     if not gitignore.exists():
-        gitignore.write_text(
+        atomic_write_text(
+            gitignore,
             "# Never commit secrets. Memory files are plain text.\n"
             "*.env\n*.pem\n*.key\ncredentials.json\n",
-            encoding="utf-8",
         )
     readme = base / "README.md"
     if not readme.exists():
-        readme.write_text(
+        atomic_write_text(
+            readme,
             "# Never Say It Twice memory\n\n"
             "Owned by the Never Say It Twice Claude Code plugin.\n"
             "Holds decisions, lessons, and enforcement counters for this project.\n"
             "Do not store secrets, tokens, or `.env` values here.\n",
-            encoding="utf-8",
         )
     return base
 
 
-def write_json(path: Path, data: Any) -> None:
+def atomic_write_text(path: Path, text: str) -> None:
+    """Write text atomically (temp file + replace) to avoid torn reads."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def write_json(path: Path, data: Any) -> None:
+    atomic_write_text(path, json.dumps(data, indent=2, sort_keys=True) + "\n")
 
 
 def read_json(path: Path, default: Any = None) -> Any:
@@ -117,7 +132,7 @@ def read_json(path: Path, default: Any = None) -> Any:
         return default
     try:
         return json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, OSError):
         return default
 
 
@@ -146,13 +161,14 @@ def parse_frontmatter(text: str) -> tuple[dict[str, Any], str]:
     for line in raw.splitlines():
         if not line.strip():
             continue
-        if line.startswith("  - ") and list_key:
+        # List item at any indent: "  - x" or "    - x"
+        list_item = re.match(r"^(\s+)- (.+)$", line)
+        if list_item and list_key:
+            value = _parse_scalar(list_item.group(2).strip())
             target = meta
             if nested_map and key and isinstance(meta.get(key), dict):
                 target = meta[key]
-                target.setdefault(list_key, []).append(_parse_scalar(line[4:].strip()))
-            else:
-                meta.setdefault(list_key, []).append(_parse_scalar(line[4:].strip()))
+            target.setdefault(list_key, []).append(value)
             continue
         if ":" in line and not line.startswith(" "):
             key, val = line.split(":", 1)
@@ -176,6 +192,8 @@ def parse_frontmatter(text: str) -> tuple[dict[str, Any], str]:
                 meta[key] = _parse_scalar(val)
         elif line.startswith("  ") and key:
             nested = line.strip()
+            if nested.startswith("- "):
+                continue
             if ":" not in nested:
                 continue
             nk, nv = nested.split(":", 1)
@@ -183,7 +201,10 @@ def parse_frontmatter(text: str) -> tuple[dict[str, Any], str]:
             if not isinstance(meta.get(key), dict):
                 meta[key] = {}
             nested_map = True
-            if nv == "":
+            if nv == "[]":
+                meta[key][nk] = []
+                list_key = None
+            elif nv == "":
                 meta[key][nk] = []
                 list_key = nk
             else:
@@ -229,7 +250,15 @@ def dump_frontmatter(meta: dict[str, Any]) -> str:
             else:
                 lines.append(f"{key}:")
                 for nk, nv in val.items():
-                    lines.append(f"  {nk}: {_dump_scalar(nv)}")
+                    if isinstance(nv, list):
+                        if not nv:
+                            lines.append(f"  {nk}: []")
+                        else:
+                            lines.append(f"  {nk}:")
+                            for item in nv:
+                                lines.append(f"    - {_dump_scalar(item)}")
+                    else:
+                        lines.append(f"  {nk}: {_dump_scalar(nv)}")
         else:
             lines.append(f"{key}: {_dump_scalar(val)}")
     lines.append("---")
@@ -280,6 +309,7 @@ class MemoryItem:
 
     def to_meta(self) -> dict[str, Any]:
         return {
+            "schema": SCHEMA_VERSION,
             "id": self.id,
             "kind": self.kind,
             "title": self.title,
@@ -357,8 +387,7 @@ def save_item(item: MemoryItem, root: Path | None = None) -> Path:
     if item.failure_signature:
         item.failure_signature = redact(item.failure_signature)
     path = item.path or item_path(base, item)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(item.render(), encoding="utf-8")
+    atomic_write_text(path, item.render())
     item.path = path
     rebuild_index(root)
     return path
@@ -399,23 +428,58 @@ def path_exists_in_project(root: Path, pattern: str) -> bool:
 
 
 def branch_merged(root: Path, branch: str) -> bool:
-    # Best-effort: treat missing local branch + main containing tip as merged, else False.
+    """True only when we can prove the named branch's tip is already in HEAD.
+
+    Missing/typo branches do NOT auto-retire (false retire hurts more than a
+    leftover rule). Current checkout of that branch also does not count as merged.
+    """
     import subprocess
 
+    branch = (branch or "").strip()
+    if not branch or ".." in branch or branch.startswith("-"):
+        return False
+
     try:
-        # If branch ref is gone locally, assume merged/deleted.
-        r = subprocess.run(
-            ["git", "-C", str(root), "rev-parse", "--verify", f"refs/heads/{branch}"],
+        head_branch = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--abbrev-ref", "HEAD"],
             capture_output=True,
             text=True,
+            timeout=5,
         )
-        if r.returncode != 0:
-            return True
-        tip = r.stdout.strip()
+        if head_branch.returncode == 0 and head_branch.stdout.strip() == branch:
+            return False
+
+        tip = None
+        for ref in (f"refs/heads/{branch}", f"refs/remotes/origin/{branch}"):
+            r = subprocess.run(
+                ["git", "-C", str(root), "rev-parse", "--verify", ref],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if r.returncode == 0:
+                tip = r.stdout.strip()
+                break
+        if not tip:
+            # Branch gone: do not guess. User can nst retire explicitly.
+            return False
+
+        head = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if head.returncode != 0:
+            return False
+        if tip == head.stdout.strip():
+            return False
+
         c = subprocess.run(
             ["git", "-C", str(root), "merge-base", "--is-ancestor", tip, "HEAD"],
             capture_output=True,
             text=True,
+            timeout=5,
         )
         return c.returncode == 0
     except Exception:
@@ -514,47 +578,138 @@ def rebuild_index(root: Path | None = None) -> None:
         for i in other:
             lines.append(f"- **{i.id}** [{i.status}]: {i.title} — {i.retired_reason or ''}")
     lines.append("")
-    (base / INDEX_MD).write_text("\n".join(lines), encoding="utf-8")
+    atomic_write_text(base / INDEX_MD, "\n".join(lines))
 
 
-def glob_match(path: str, patterns: Iterable[str]) -> bool:
+def normalize_project_path(path: str, root: Path | None = None) -> str:
+    """Make a tool path comparable to scope globs (project-relative, /-separated)."""
+    if not path:
+        return ""
+    text = str(path).strip().replace("\\", "/")
+    # file:// URIs
+    if text.startswith("file://"):
+        text = text[7:]
+    proj = (root or project_root()).resolve()
+    candidate = Path(text)
+    try:
+        if candidate.is_absolute():
+            return str(candidate.resolve().relative_to(proj)).replace("\\", "/")
+    except (ValueError, OSError):
+        # Outside project: keep basename-ish absolute form without forcing a match.
+        pass
+    # Strip leading ./ and optional absolute prefix that still contains the project path.
+    text = text.lstrip("./")
+    proj_s = str(proj).replace("\\", "/").rstrip("/") + "/"
+    if text.startswith(proj_s):
+        text = text[len(proj_s) :]
+    return text
+
+
+def scope_pattern_base(pattern: str) -> str:
+    """Strip trailing globs so 'src/settings/**' → 'src/settings' for prefix/cmd checks."""
+    p = (pattern or "").replace("\\", "/").lstrip("./")
+    p = re.sub(r"(/\*\*)+$", "", p)
+    p = re.sub(r"/\*$", "", p)
+    return p.rstrip("/")
+
+
+def glob_match(path: str, patterns: Iterable[str], root: Path | None = None) -> bool:
     if not patterns:
         return True
-    norm = path.lstrip("./")
+    norm = normalize_project_path(path, root)
+    if not norm:
+        return False
     for pat in patterns:
-        p = pat.lstrip("./")
+        p = pat.replace("\\", "/").lstrip("./")
         if fnmatch(norm, p) or fnmatch(Path(norm).name, p):
             return True
+        base = scope_pattern_base(p)
         # directory prefix: src/settings matches src/settings/foo.ts
-        if not any(ch in p for ch in "*?[") and (norm == p or norm.startswith(p.rstrip("/") + "/")):
+        if base and (norm == base or norm.startswith(base + "/")):
+            return True
+        # **/foo style
+        if p.startswith("**/") and (fnmatch(norm, p[3:]) or fnmatch(Path(norm).name, p[3:])):
             return True
     return False
 
 
-def item_applies_to_path(item: MemoryItem, path: str | None) -> bool:
+def collect_tool_paths(tool_input: dict[str, Any], root: Path | None = None) -> list[str]:
+    """Gather every file path a tool call might touch (Edit/Write/MultiEdit)."""
+    paths: list[str] = []
+    for key in ("file_path", "path", "filePath"):
+        if tool_input.get(key):
+            paths.append(normalize_project_path(str(tool_input[key]), root))
+    edits = tool_input.get("edits")
+    if isinstance(edits, list):
+        for edit in edits:
+            if not isinstance(edit, dict):
+                continue
+            for key in ("file_path", "path", "filePath"):
+                if edit.get(key):
+                    paths.append(normalize_project_path(str(edit[key]), root))
+    # Dedupe while preserving order
+    seen: set[str] = set()
+    out: list[str] = []
+    for p in paths:
+        if p and p not in seen:
+            seen.add(p)
+            out.append(p)
+    return out
+
+
+def item_applies_to_path(item: MemoryItem, path: str | None, root: Path | None = None) -> bool:
     if not item.scope:
         return True
     if not path:
-        return True  # unknown path: keep in session summary, but enforcement uses path
-    return glob_match(path, item.scope)
+        return True  # unknown path: keep in session summary; enforcement uses stricter match
+    return glob_match(path, item.scope, root)
 
 
-def item_matches_tool(item: MemoryItem, tool: str, tool_input: dict[str, Any]) -> bool:
+def bash_hits_scope(command: str, scope: list[str]) -> bool:
+    """Heuristic: does a Bash command clearly target a scoped path?"""
+    cmd = command or ""
+    if not cmd or not scope:
+        return False
+    for pat in scope:
+        base = scope_pattern_base(pat)
+        if not base or len(base) < 3:
+            continue
+        # Prefer path-like tokens; avoid matching tiny fragments.
+        if base in cmd:
+            return True
+        # Quoted / escaped variants
+        if base.replace("/", r"\/") in cmd:
+            return True
+    return False
+
+
+def item_matches_tool(
+    item: MemoryItem,
+    tool: str,
+    tool_input: dict[str, Any],
+    root: Path | None = None,
+) -> bool:
     tools = item.match_tools or ["Edit", "Write", "Bash"]
     if tool not in tools and not any(t.lower() == tool.lower() for t in tools):
         return False
     if tool in ("Edit", "Write", "MultiEdit"):
-        path = tool_input.get("file_path") or tool_input.get("path") or ""
-        if item.scope and path and not glob_match(path, item.scope):
+        paths = collect_tool_paths(tool_input, root)
+        if not item.scope:
+            return True
+        # Scoped rule: only match when we can see an in-scope path.
+        if not paths:
             return False
-        return True
+        return any(glob_match(p, item.scope, root) for p in paths)
     if tool == "Bash":
         cmd = str(tool_input.get("command") or "")
         if item.bash_patterns:
-            return any(re.search(pat, cmd) for pat in item.bash_patterns)
-        # Without bash patterns, block destructive edits only when command clearly targets scoped paths.
+            try:
+                return any(re.search(pat, cmd) for pat in item.bash_patterns)
+            except re.error:
+                return False
+        # Without bash patterns, match only when the command clearly targets scoped paths.
         if item.scope:
-            return any(s.rstrip("/") in cmd for s in item.scope)
+            return bash_hits_scope(cmd, item.scope)
         return False
     return False
 
@@ -697,18 +852,25 @@ def format_injection(items: list[MemoryItem], *, limit: int = 30) -> str:
         return (
             "Never Say It Twice: no active project memory yet. "
             "When the user agrees a lasting rule, call the remember skill "
-            f"or write under {MEMORY_DIRNAME}/decisions/."
+            f"(or `nst remember`) so it is stored under {MEMORY_DIRNAME}/decisions/ "
+            "with why, who, when, and scope — do not only reply in chat."
         )
+    decisions = [i for i in items if i.kind == "decision"]
+    lessons = [i for i in items if i.kind == "lesson"]
+    enforced = [i for i in decisions if i.enforce]
     lines = [
         "Never Say It Twice — active project memory (respect these; do not re-ask):",
+        f"Summary: {len(decisions)} decision(s), {len(lessons)} lesson(s)"
+        + (f", {len(enforced)} enforced" if enforced else "")
+        + f". Full index: {MEMORY_DIRNAME}/INDEX.md",
         "",
     ]
     for item in items[:limit]:
         scope = ", ".join(item.scope) if item.scope else "whole project"
         until = f"; until {item.until}" if item.until else ""
-        enforce = " [ENFORCED: repeated breaks are blocked]" if item.enforce else ""
+        enforce = " [ENFORCED: repeated breaks are blocked via PreToolUse]" if item.enforce else ""
         lines.append(f"- [{item.kind}/{item.id}] {item.title}")
-        lines.append(f"  why: {item.why}")
+        lines.append(f"  why: {item.why or '(missing — enrich with remember/learn-failure)'}")
         lines.append(f"  who: {item.who}; when: {item.when}; where: {scope}{until}{enforce}")
         if item.kind == "lesson" and item.failure_signature:
             lines.append(f"  failure signature: {item.failure_signature}")
@@ -719,16 +881,20 @@ def format_injection(items: list[MemoryItem], *, limit: int = 30) -> str:
         lines.append(f"... and {len(items) - limit} more in {MEMORY_DIRNAME}/INDEX.md")
     lines.append("")
     lines.append(
-        "If a rule no longer applies, retire it (retire skill) instead of stacking a contradiction. "
+        "If a rule no longer applies, retire it (retire skill / `nst retire`) instead of stacking a contradiction. "
         "If something fails for a project-specific reason, record a lesson (learn-failure skill)."
     )
     return "\n".join(lines)
 
 
 def relevant_for_prompt(items: list[MemoryItem], prompt: str) -> list[MemoryItem]:
-    words = {w.lower() for w in re.findall(r"[a-zA-Z0-9_./-]{3,}", prompt or "")}
-    if not words:
-        return items
+    """Prefer prompt-relevant memories; always keep enforced decisions and unscored project-wide rules."""
+    if not items:
+        return []
+    words = {w.lower() for w in re.findall(r"[a-zA-Z0-9_./*-]{3,}", prompt or "")}
+    # Path-ish tokens from the prompt boost scope hits.
+    path_tokens = {w for w in words if "/" in w or w.endswith("**")}
+
     scored: list[tuple[int, MemoryItem]] = []
     for item in items:
         hay = " ".join(
@@ -742,18 +908,40 @@ def relevant_for_prompt(items: list[MemoryItem], prompt: str) -> list[MemoryItem
             ]
         ).lower()
         score = sum(1 for w in words if w in hay)
-        # Always keep enforced decisions.
+        for pt in path_tokens:
+            if item.scope and any(
+                pt in s or scope_pattern_base(s) in pt or pt in scope_pattern_base(s)
+                for s in item.scope
+            ):
+                score += 3
+        # Always keep enforced decisions visible.
         if item.enforce:
-            score += 5
+            score += 10
         if item.kind == "lesson":
             score += 1
-        if score > 0 or not item.scope:
+        # Project-wide (no scope) stays available as light context.
+        if score > 0 or not item.scope or item.enforce:
             scored.append((score, item))
-    scored.sort(key=lambda t: (-t[0], t[1].when), reverse=False)
-    scored.sort(key=lambda t: -t[0])
-    # Prefer relevant; fall back to all if nothing matched.
-    picked = [i for s, i in scored if s > 0] or items
-    return picked[:20]
+
+    if not words:
+        # No tokens: keep enforced + project-wide + all (cap later).
+        return items[:20]
+
+    scored.sort(key=lambda t: (-t[0], t[1].when))
+    picked = [i for s, i in scored if s > 0]
+    if not picked:
+        picked = list(items)
+    # Deduplicate while preserving score order
+    seen: set[str] = set()
+    out: list[MemoryItem] = []
+    for item in picked:
+        if item.id in seen:
+            continue
+        seen.add(item.id)
+        out.append(item)
+        if len(out) >= 20:
+            break
+    return out
 
 
 def find_claude_md_conflicts(root: Path | None = None) -> list[str]:
@@ -813,13 +1001,6 @@ def hook_ok_context(event: str, context: str, **extra: Any) -> None:
     emit(payload)
 
 
-def extract_tool_path(tool_input: dict[str, Any]) -> str | None:
-    for key in ("file_path", "path", "filePath"):
-        if tool_input.get(key):
-            return str(tool_input[key])
-    edits = tool_input.get("edits")
-    if isinstance(edits, list) and edits:
-        first = edits[0] if isinstance(edits[0], dict) else {}
-        if first.get("file_path"):
-            return str(first["file_path"])
-    return None
+def extract_tool_path(tool_input: dict[str, Any], root: Path | None = None) -> str | None:
+    paths = collect_tool_paths(tool_input, root)
+    return paths[0] if paths else None

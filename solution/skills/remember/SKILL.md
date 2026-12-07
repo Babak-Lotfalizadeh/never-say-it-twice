@@ -33,15 +33,20 @@ Useful flags:
 - `--until`: ISO date/time when the rule expires.
 - `--until-files-missing`: retire when these paths/globs are gone.
 - `--until-branch-merged`: retire when that branch is merged/removed.
-- `--enforce`: count breaks; block the action after `--block-after` (default 2).
-- `--bash-pattern`: regexes for Bash commands that break the rule.
+- `--enforce`: count breaks; **block** the action after `--block-after` (default 2). Use this when “stop breaking again” matters (e.g. freeze a folder).
+- `--bash-pattern`: regexes for Bash commands that break the rule (preferred over soft path heuristics).
 - `--supersedes`: id of an older decision this replaces (marks the old one superseded).
 
-If `nst` is unavailable, write a markdown file under `.never-say-it-twice/decisions/` with YAML frontmatter matching existing entries (`id`, `kind: decision`, `title`, `why`, `who`, `when`, `scope`, `until`, `status: active`, `enforce`, …), then run `nst reindex`.
+Quick prompt capture (also works): a user line like
+`remember: Leave settings alone because redesign --scope src/settings/** --enforce`
+is stored automatically by the UserPromptSubmit hook.
+
+If `nst` is unavailable, write a markdown file under `.never-say-it-twice/decisions/` with YAML frontmatter matching existing entries (`schema`, `id`, `kind: decision`, `title`, `why`, `who`, `when`, `scope`, `until`, `status: active`, `enforce`, `match`, …), then run `nst reindex`.
 
 ## Rules
 
 - Always store **why**, **who**, and **when**.
+- Prefer a concrete `--scope` so PreToolUse only fires where the rule belongs (absolute editor paths are normalized to the project).
 - Never store secrets, tokens, or `.env` values.
 - If this contradicts an older active rule, supersede or retire the old one — do not stack opposites.
 - Tell the user the new id and where it was written.

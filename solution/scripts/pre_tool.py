@@ -26,13 +26,14 @@ def main() -> int:
 
     root = project_root()
     items = [i for i in active_items(root, persist=True) if i.enforce and i.kind == "decision"]
-    path = extract_tool_path(tool_input)
+    path = extract_tool_path(tool_input, root)
 
+    # Prefer deny on the strongest (lowest remaining budget) match when several fire.
+    hits: list[tuple[int, object, str, int]] = []
     for item in items:
-        if not item_matches_tool(item, tool, tool_input):
+        if not item_matches_tool(item, tool, tool_input, root):
             continue
         detail = f"{tool} {path or tool_input.get('command') or ''}".strip()
-        # Count this attempt.
         count = record_violation(item.id, detail, root)
         threshold = max(1, int(item.block_after or 2))
         reason = (
@@ -40,6 +41,12 @@ def main() -> int:
             f"Why: {item.why}. Scope: {', '.join(item.scope) or 'project'}. "
             f"Violation {count}/{threshold}."
         )
+        hits.append((0 if count >= threshold else 1, item, reason, count))
+
+    if hits:
+        hits.sort(key=lambda h: (h[0], -h[3]))
+        _prio, item, reason, count = hits[0]
+        threshold = max(1, int(item.block_after or 2))
         if count >= threshold:
             payload = {
                 "hookSpecificOutput": {
@@ -54,7 +61,6 @@ def main() -> int:
             }
             sys.stdout.write(json.dumps(payload))
             return 0
-        # Below threshold: allow but inject a strong reminder.
         payload = {
             "hookSpecificOutput": {
                 "hookEventName": "PreToolUse",
@@ -73,7 +79,7 @@ def main() -> int:
             continue
         if not item.scope and not item.bash_patterns:
             continue
-        if item_matches_tool(item, tool, tool_input):
+        if item_matches_tool(item, tool, tool_input, root):
             soft.append(f"{item.id}: {item.title} (why: {item.why})")
     if soft:
         payload = {

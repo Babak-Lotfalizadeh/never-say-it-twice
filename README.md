@@ -42,8 +42,8 @@ Requires macOS or Linux, Python 3, and Claude Code signed in. No extra packages.
 | Job | How |
 |---|---|
 | Remember what was agreed, and why | Decisions in `.never-say-it-twice/decisions/` with why / who / when / scope / expiry. Re-injected on `SessionStart` and relevant prompts. |
-| Know when a rule stops applying | `until` dates, `until_files_missing`, `until_branch_merged`, and auto-`stale` when scoped paths disappear. `retire` skill / `nst retire`. |
-| Apply a rule only where it belongs | `scope` globs; prompt recall prefers matching rules; PreToolUse reminders are path-aware. |
+| Know when a rule stops applying | `until` dates, `until_files_missing`, `until_branch_merged` (only when git can prove the tip is in HEAD), and auto-`stale` when scoped paths disappear. `retire` skill / `nst retire`. |
+| Apply a rule only where it belongs | `scope` globs (absolute tool paths are normalized to the project); prompt recall prefers matching rules; PreToolUse is path-aware for Edit/Write/MultiEdit/Bash. |
 | Learn from what went wrong | `PostToolUseFailure` writes lesson stubs; `learn-failure` skill / `nst lesson` enrich them. |
 | Keep the instructions clean | `clean-instructions` skill + `nst clean-plan` flag duplicates/contradictions; prefer replace over append. |
 | Stop a rule being broken again | Enforced decisions count breaks in `violations.json`; after `block_after` (default 2), `PreToolUse` **denies** the tool call. |
@@ -63,7 +63,9 @@ All durable state is plain files owned by the plugin under the **project**:
   archive/              reserved
 ```
 
-Never store secrets, tokens, or `.env` values there. Writes are redacted for common secret patterns.
+Decision/lesson files use schema version `1` in frontmatter (`schema`, `id`, `kind`, `title`, `why`, `who`, `when`, `scope`, `until*`, `status`, `enforce`, `match.tools` / `match.bash_patterns`, …).
+
+Never store secrets, tokens, or `.env` values there. Writes are redacted for common secret patterns and written atomically (temp + replace).
 
 ## Hooks
 
@@ -72,7 +74,7 @@ Defined in `solution/hooks/hooks.json`:
 | Event | Script | Role |
 |---|---|---|
 | `SessionStart` | `scripts/session_start.py` | Inject active memory (+ hygiene warnings) |
-| `UserPromptSubmit` | `scripts/prompt_submit.py` | Inject relevant memory; nudge capture; honor `remember:` / `nst:` lines |
+| `UserPromptSubmit` | `scripts/prompt_submit.py` | Inject relevant memory; nudge capture; honor `remember:` / `nst:` lines (optional `--scope` / `--enforce` / `--until`) |
 | `PreToolUse` (`Edit\|Write\|MultiEdit\|Bash`) | `scripts/pre_tool.py` | Remind / **deny** enforced breaks |
 | `PostToolUse` | `scripts/post_tool.py` | Refresh stale/expiry status |
 | `PostToolUseFailure` | `scripts/post_tool_failure.py` | Auto lesson stub |

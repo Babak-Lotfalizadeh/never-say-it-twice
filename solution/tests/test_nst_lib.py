@@ -44,6 +44,8 @@ class NeverSayItTwiceTests(unittest.TestCase):
         self.assertIn("Leave settings page alone", text)
         self.assertIn("Redesign in flight", text)
         self.assertIn(item.id, text)
+        self.assertIn("ENFORCED", text)
+        self.assertIn("schema", item.to_meta())
 
     def test_expiry_retires_rule(self) -> None:
         nst.remember(
@@ -65,8 +67,73 @@ class NeverSayItTwiceTests(unittest.TestCase):
             enforce=True,
             root=self.root,
         )
-        self.assertTrue(nst.item_matches_tool(item, "Edit", {"file_path": "src/settings/page.ts"}))
-        self.assertFalse(nst.item_matches_tool(item, "Edit", {"file_path": "src/app/main.ts"}))
+        self.assertTrue(nst.item_matches_tool(item, "Edit", {"file_path": "src/settings/page.ts"}, self.root))
+        self.assertFalse(nst.item_matches_tool(item, "Edit", {"file_path": "src/app/main.ts"}, self.root))
+
+    def test_absolute_path_scope_matching(self) -> None:
+        item = nst.remember(
+            "Settings freeze",
+            "why",
+            scope=["src/settings/**"],
+            enforce=True,
+            root=self.root,
+        )
+        abs_path = str(self.root / "src" / "settings" / "page.ts")
+        self.assertTrue(
+            nst.item_matches_tool(item, "Edit", {"file_path": abs_path}, self.root),
+            "Claude Code usually sends absolute paths; enforcement must still match",
+        )
+        other = str(self.root / "src" / "app" / "main.ts")
+        self.assertFalse(nst.item_matches_tool(item, "Edit", {"file_path": other}, self.root))
+
+    def test_multiedit_matches_any_in_scope_path(self) -> None:
+        item = nst.remember(
+            "Settings freeze",
+            "why",
+            scope=["src/settings/**"],
+            enforce=True,
+            match_tools=["Edit", "Write", "MultiEdit", "Bash"],
+            root=self.root,
+        )
+        payload = {
+            "edits": [
+                {"file_path": "src/app/main.ts"},
+                {"file_path": str(self.root / "src" / "settings" / "page.ts")},
+            ]
+        }
+        self.assertTrue(nst.item_matches_tool(item, "MultiEdit", payload, self.root))
+        only_app = {"edits": [{"file_path": "src/app/main.ts"}]}
+        self.assertFalse(nst.item_matches_tool(item, "MultiEdit", only_app, self.root))
+
+    def test_bash_scope_strips_glob_stars(self) -> None:
+        item = nst.remember(
+            "Settings freeze",
+            "why",
+            scope=["src/settings/**"],
+            enforce=True,
+            root=self.root,
+        )
+        self.assertTrue(
+            nst.item_matches_tool(
+                item,
+                "Bash",
+                {"command": "sed -i '' 's/a/b/' src/settings/page.ts"},
+                self.root,
+            )
+        )
+        self.assertFalse(
+            nst.item_matches_tool(item, "Bash", {"command": "echo hello"}, self.root)
+        )
+
+    def test_scoped_edit_without_path_does_not_match(self) -> None:
+        item = nst.remember(
+            "Settings freeze",
+            "why",
+            scope=["src/settings/**"],
+            enforce=True,
+            root=self.root,
+        )
+        self.assertFalse(nst.item_matches_tool(item, "Edit", {}, self.root))
 
     def test_enforcement_counts_and_blocks_threshold(self) -> None:
         item = nst.remember(
@@ -110,6 +177,55 @@ class NeverSayItTwiceTests(unittest.TestCase):
         self.assertEqual(items[old.id].status, "superseded")
         self.assertEqual(items[new.id].status, "active")
 
+    def test_frontmatter_roundtrip_nested_match(self) -> None:
+        item = nst.remember(
+            "Freeze settings",
+            "pr open",
+            scope=["src/settings/**"],
+            enforce=True,
+            bash_patterns=[r"rm\s+-rf\s+src/settings", r"settings"],
+            match_tools=["Edit", "Write", "Bash"],
+            root=self.root,
+        )
+        loaded = nst.MemoryItem.from_file(item.path)
+        self.assertEqual(loaded.match_tools, ["Edit", "Write", "Bash"])
+        self.assertEqual(loaded.bash_patterns, [r"rm\s+-rf\s+src/settings", r"settings"])
+        self.assertTrue(loaded.enforce)
+        self.assertEqual(loaded.to_meta().get("schema"), nst.SCHEMA_VERSION)
+
+    def test_relevant_for_prompt_keeps_enforced(self) -> None:
+        enforced = nst.remember(
+            "Leave settings alone",
+            "redesign",
+            scope=["src/settings/**"],
+            enforce=True,
+            root=self.root,
+        )
+        other = nst.remember(
+            "Use tabs in docs",
+            "style",
+            scope=["docs/**"],
+            root=self.root,
+        )
+        picked = nst.relevant_for_prompt(
+            nst.active_items(self.root, persist=False),
+            "please refactor the billing module tomorrow",
+        )
+        ids = {i.id for i in picked}
+        self.assertIn(enforced.id, ids)
+        # Unrelated scoped rule should not dominate when nothing matches.
+        self.assertNotIn(other.id, ids)
+
+    def test_branch_merged_unknown_is_false(self) -> None:
+        self.assertFalse(nst.branch_merged(self.root, "definitely-not-a-real-branch-xyz"))
+
+    def test_atomic_write_creates_readable_file(self) -> None:
+        path = self.root / "out" / "file.txt"
+        nst.atomic_write_text(path, "hello\n")
+        self.assertEqual(path.read_text(encoding="utf-8"), "hello\n")
+        leftovers = list((self.root / "out").glob(".*.tmp"))
+        self.assertEqual(leftovers, [])
+
     def test_pre_tool_script_denies_after_threshold(self) -> None:
         item = nst.remember(
             "Settings freeze",
@@ -119,13 +235,12 @@ class NeverSayItTwiceTests(unittest.TestCase):
             block_after=1,
             root=self.root,
         )
-        # Simulate hook stdin
         import subprocess
 
         script = ROOT / "scripts" / "pre_tool.py"
         payload = {
             "tool_name": "Edit",
-            "tool_input": {"file_path": "src/settings/page.ts"},
+            "tool_input": {"file_path": str(self.root / "src" / "settings" / "page.ts")},
         }
         env = os.environ.copy()
         env["CLAUDE_PROJECT_DIR"] = str(self.root)
@@ -137,11 +252,66 @@ class NeverSayItTwiceTests(unittest.TestCase):
             env=env,
             cwd=str(self.root),
         )
-        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
         out = json.loads(proc.stdout)
         decision = out["hookSpecificOutput"]["permissionDecision"]
         self.assertEqual(decision, "deny")
         self.assertIn(item.id, out["hookSpecificOutput"]["permissionDecisionReason"])
+
+    def test_session_start_injects_memory(self) -> None:
+        item = nst.remember(
+            "Leave settings alone",
+            "redesign",
+            scope=["src/settings/**"],
+            enforce=True,
+            root=self.root,
+        )
+        import subprocess
+
+        script = ROOT / "scripts" / "session_start.py"
+        env = os.environ.copy()
+        env["CLAUDE_PROJECT_DIR"] = str(self.root)
+        proc = subprocess.run(
+            [sys.executable, str(script)],
+            input="{}",
+            text=True,
+            capture_output=True,
+            env=env,
+            cwd=str(self.root),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = json.loads(proc.stdout)
+        ctx = out["hookSpecificOutput"]["additionalContext"]
+        self.assertIn(item.id, ctx)
+        self.assertIn("Leave settings alone", ctx)
+        self.assertIn("redesign", ctx)
+
+    def test_prompt_submit_auto_capture_with_flags(self) -> None:
+        import subprocess
+
+        script = ROOT / "scripts" / "prompt_submit.py"
+        prompt = (
+            "remember: Leave settings alone because redesign in flight "
+            "--scope src/settings/** --enforce"
+        )
+        env = os.environ.copy()
+        env["CLAUDE_PROJECT_DIR"] = str(self.root)
+        proc = subprocess.run(
+            [sys.executable, str(script)],
+            input=json.dumps({"prompt": prompt}),
+            text=True,
+            capture_output=True,
+            env=env,
+            cwd=str(self.root),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = json.loads(proc.stdout)
+        ctx = out["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("Captured decision", ctx)
+        active = nst.active_items(self.root, persist=False)
+        self.assertEqual(len(active), 1)
+        self.assertTrue(active[0].enforce)
+        self.assertEqual(active[0].scope, ["src/settings/**"])
 
 
 if __name__ == "__main__":

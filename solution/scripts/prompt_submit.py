@@ -53,15 +53,48 @@ def main() -> int:
         context += "\n\n" + "\n".join(hints)
 
     # Lightweight auto-capture for explicit "NST:" / "remember:" directives.
+    # Examples:
+    #   remember: Leave settings alone because redesign in flight --scope src/settings/** --enforce
+    #   nst: Never force-push main because team policy
     m = re.search(
-        r"(?im)^\s*(?:nst|remember)\s*:\s*(.+?)(?:\s+because\s+(.+))?$",
+        r"(?im)^\s*(?:nst|remember)\s*:\s*(.+)$",
         prompt,
     )
     if m:
-        title = m.group(1).strip().rstrip(".")
-        why = (m.group(2) or "Captured from explicit remember directive").strip()
-        item = remember(title, why, who="user", source="prompt", root=root)
-        context += f"\n\nCaptured decision {item.id}: {item.title} (why: {item.why})."
+        raw_line = m.group(1).strip()
+        scope: list[str] = []
+        enforce = False
+        until = None
+        # Pull trailing flags before splitting because/why.
+        for sm in re.finditer(r"--scope\s+(\S+)", raw_line, flags=re.I):
+            scope.append(sm.group(1).strip("\"'"))
+        if re.search(r"--enforce\b", raw_line, flags=re.I):
+            enforce = True
+        um = re.search(r"--until\s+(\S+)", raw_line, flags=re.I)
+        if um:
+            until = um.group(1)
+        cleaned = re.sub(r"\s--(?:scope|until)\s+\S+", "", raw_line, flags=re.I)
+        cleaned = re.sub(r"\s--enforce\b", "", cleaned, flags=re.I).strip()
+        parts = re.split(r"\s+because\s+", cleaned, maxsplit=1, flags=re.I)
+        title = parts[0].strip().rstrip(".")
+        why = (parts[1].strip() if len(parts) > 1 else "Captured from explicit remember directive")
+        if title:
+            item = remember(
+                title,
+                why,
+                who="user",
+                scope=scope,
+                until=until,
+                enforce=enforce,
+                source="prompt",
+                root=root,
+            )
+            context += (
+                f"\n\nCaptured decision {item.id}: {item.title} (why: {item.why}"
+                + (f"; scope: {', '.join(item.scope)}" if item.scope else "")
+                + ("; enforced" if item.enforce else "")
+                + ")."
+            )
 
     hook_ok_context("UserPromptSubmit", context)
     return 0

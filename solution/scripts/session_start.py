@@ -22,7 +22,13 @@ def main() -> int:
     root = project_root()
     ensure_layout(root)
     items = active_items(root, persist=True)
-    context = format_injection(items)
+    # Put enforced decisions first so the host surface shows them early.
+    items = sorted(items, key=lambda i: (0 if i.enforce else 1, 0 if i.kind == "decision" else 1, i.when))
+    source = str(data.get("source") or data.get("reason") or "")
+    header = "Session start — reloading durable project memory."
+    if source:
+        header = f"Session start ({source}) — reloading durable project memory."
+    context = header + "\n\n" + format_injection(items)
     conflicts = find_claude_md_conflicts(root)
     if conflicts:
         context += "\n\nInstruction hygiene warnings:\n" + "\n".join(f"- {c}" for c in conflicts)

@@ -1,6 +1,6 @@
 {
   "name": "never-say-it-twice",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Learns project decisions as you work: remembers why, retires stale rules, scopes them, learns from failures, keeps instructions clean, and blocks repeated breaks.",
   "author": {
     "name": "Babak Lotfalizadeh"
