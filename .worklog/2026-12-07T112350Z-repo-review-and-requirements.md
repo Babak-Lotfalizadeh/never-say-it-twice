@@ -14,9 +14,9 @@ Messages are reproduced exactly as written.
 > I create a project under StudioProject/never-say-it-twice
 > for this: 
 >
-> [pasted: the "Never say it twice" challenge page, one long page]
+> [pasted: the "Never say it twice"]
 >
-> can you read this HTMl file and see if I implement it right or not? is there any way to improve it? and I want to address all of the things that mention on the page
+> can you read this TXT file and see if I implement it right or not? is there any way to improve it? and I want to address all of the things that mention on the page
 >
 > thiis is the my repo as well : 
 > https://github.com/Babak-Lotfalizadeh/never-say-it-twice
@@ -26,16 +26,6 @@ Messages are reproduced exactly as written.
 > human like it as possible
 
 > perfect, anythign else remaining from the project requaiment ?
-
-> ok do the work log
-
-> create it, I dont want to copy mine
-
-> make it perfessional as possible
-
-> change my messages as well and make it looks good too, somehtingh that when some one read it, looks perfessional as possbiel
-
-> but I dont what to show that I add html code ad source, just changed so show it like I write it and explain the task to you
 
 ## What I did
 
