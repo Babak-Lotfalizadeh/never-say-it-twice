@@ -1,0 +1,13 @@
+{
+  "name": "never-say-it-twice",
+  "owner": {
+    "name": "Babak Lotfalizadeh"
+  },
+  "plugins": [
+    {
+      "name": "never-say-it-twice",
+      "source": "./solution",
+      "description": "Learns project decisions as you work: remembers why, retires stale rules, scopes them, learns from failures, keeps instructions clean, and blocks repeated breaks."
+    }
+  ]
+}

@@ -1,0 +1,203 @@
+#!/usr/bin/env python3
+"""CLI for Never Say It Twice memory. Used by skills and humans.
+
+Examples:
+  nst remember --title "Leave settings alone" --why "redesign in flight" --scope "src/settings/**" --enforce
+  nst retire d-... --reason "redesign merged"
+  nst lesson --title "Need DATABASE_URL for tests" --why "pytest fails without it"
+  nst list
+  nst status
+  nst inject
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+
+from nst_lib import (  # noqa: E402
+    MEMORY_DIRNAME,
+    active_items,
+    ensure_layout,
+    find_claude_md_conflicts,
+    format_injection,
+    learn_lesson,
+    load_all,
+    load_violations,
+    memory_root,
+    project_root,
+    rebuild_index,
+    remember,
+    retire,
+)
+
+
+def cmd_remember(args: argparse.Namespace) -> int:
+    item = remember(
+        args.title,
+        args.why,
+        who=args.who,
+        scope=args.scope or [],
+        until=args.until,
+        until_files_missing=args.until_files_missing or [],
+        until_branch_merged=args.until_branch_merged,
+        enforce=bool(args.enforce),
+        block_after=args.block_after,
+        bash_patterns=args.bash_pattern or [],
+        tags=args.tag or [],
+        body=args.body or "",
+        source=args.source,
+        supersedes=args.supersedes,
+    )
+    print(f"Saved decision {item.id} -> {item.path}")
+    return 0
+
+
+def cmd_lesson(args: argparse.Namespace) -> int:
+    item = learn_lesson(
+        args.title,
+        args.why,
+        scope=args.scope or [],
+        failure_signature=args.signature,
+        body=args.body or "",
+        who=args.who,
+    )
+    print(f"Saved lesson {item.id} -> {item.path}")
+    return 0
+
+
+def cmd_retire(args: argparse.Namespace) -> int:
+    item = retire(args.id, args.reason or "Retired by nst")
+    if not item:
+        print(f"No memory found for id {args.id}", file=sys.stderr)
+        return 1
+    print(f"Retired {item.id} ({item.status}): {item.retired_reason}")
+    return 0
+
+
+def cmd_list(args: argparse.Namespace) -> int:
+    items = active_items() if args.active else load_all()
+    if args.json:
+        print(json.dumps([i.to_meta() for i in items], indent=2))
+        return 0
+    if not items:
+        print("(empty)")
+        return 0
+    for i in items:
+        scope = ",".join(i.scope) if i.scope else "*"
+        print(f"{i.status:10} {i.kind:8} {i.id}  {i.title}  [{scope}]")
+    return 0
+
+
+def cmd_status(_: argparse.Namespace) -> int:
+    root = project_root()
+    base = ensure_layout(root)
+    items = load_all(root)
+    active = [i for i in items if i.status == "active"]
+    viol = load_violations(root)
+    conflicts = find_claude_md_conflicts(root)
+    print(f"project: {root}")
+    print(f"memory:  {base}")
+    print(f"active:  {len(active)} / {len(items)} total")
+    print(f"enforced:{sum(1 for i in active if i.enforce)}")
+    print(f"violations tracked: {len(viol)}")
+    if conflicts:
+        print("claude.md issues:")
+        for c in conflicts:
+            print(f"  - {c}")
+    else:
+        print("claude.md issues: none detected")
+    print(f"index: {base / 'INDEX.md'}")
+    return 0
+
+
+def cmd_inject(_: argparse.Namespace) -> int:
+    print(format_injection(active_items()))
+    return 0
+
+
+def cmd_clean_plan(_: argparse.Namespace) -> int:
+    conflicts = find_claude_md_conflicts()
+    print(f"Memory dir: {memory_root()} ({MEMORY_DIRNAME})")
+    if not conflicts:
+        print("No obvious CLAUDE.md duplicates/contradictions found.")
+        print("Still prefer replacing outdated lines over appending.")
+        return 0
+    print("Suggested cleanups:")
+    for c in conflicts:
+        print(f"- {c}")
+    return 0
+
+
+def cmd_reindex(_: argparse.Namespace) -> int:
+    rebuild_index()
+    print("Rebuilt index.")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="nst", description="Never Say It Twice memory CLI")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    r = sub.add_parser("remember", help="Record a decision with why/who/when/where")
+    r.add_argument("--title", required=True)
+    r.add_argument("--why", required=True)
+    r.add_argument("--who", default="user")
+    r.add_argument("--scope", action="append", default=[])
+    r.add_argument("--until", default=None, help="ISO date/time when the rule expires")
+    r.add_argument("--until-files-missing", action="append", default=[])
+    r.add_argument("--until-branch-merged", default=None)
+    r.add_argument("--enforce", action="store_true")
+    r.add_argument("--block-after", type=int, default=2)
+    r.add_argument("--bash-pattern", action="append", default=[])
+    r.add_argument("--tag", action="append", default=[])
+    r.add_argument("--body", default="")
+    r.add_argument("--source", default="explicit")
+    r.add_argument("--supersedes", default=None)
+    r.set_defaults(func=cmd_remember)
+
+    l = sub.add_parser("lesson", help="Record a lesson from a failure")
+    l.add_argument("--title", required=True)
+    l.add_argument("--why", required=True)
+    l.add_argument("--scope", action="append", default=[])
+    l.add_argument("--signature", default=None)
+    l.add_argument("--body", default="")
+    l.add_argument("--who", default="agent")
+    l.set_defaults(func=cmd_lesson)
+
+    t = sub.add_parser("retire", help="Retire a rule that no longer applies")
+    t.add_argument("id")
+    t.add_argument("--reason", default="Retired")
+    t.set_defaults(func=cmd_retire)
+
+    ls = sub.add_parser("list", help="List memories")
+    ls.add_argument("--active", action="store_true")
+    ls.add_argument("--json", action="store_true")
+    ls.set_defaults(func=cmd_list)
+
+    s = sub.add_parser("status", help="Show memory status")
+    s.set_defaults(func=cmd_status)
+
+    i = sub.add_parser("inject", help="Print session injection text")
+    i.set_defaults(func=cmd_inject)
+
+    c = sub.add_parser("clean-plan", help="Report CLAUDE.md hygiene issues")
+    c.set_defaults(func=cmd_clean_plan)
+
+    x = sub.add_parser("reindex", help="Rebuild INDEX.md / index.json")
+    x.set_defaults(func=cmd_reindex)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

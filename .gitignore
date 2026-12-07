@@ -1,0 +1,6 @@
+__pycache__/
+*.py[cod]
+.DS_Store
+.never-say-it-twice/
+*.egg-info/
+.venv/
