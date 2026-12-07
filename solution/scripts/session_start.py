@@ -12,14 +12,14 @@ from nst_lib import (  # noqa: E402
     find_claude_md_conflicts,
     format_injection,
     hook_ok_context,
-    project_root,
+    project_root_from_hook,
     read_stdin_json,
 )
 
 
 def main() -> int:
     data = read_stdin_json()
-    root = project_root()
+    root = project_root_from_hook(data)
     ensure_layout(root)
     items = active_items(root, persist=True)
     # Put enforced decisions first so the host surface shows them early.
@@ -43,4 +43,5 @@ if __name__ == "__main__":
         raise SystemExit(main())
     except Exception as exc:  # never break session start
         sys.stderr.write(f"never-say-it-twice session_start warning: {exc}\n")
+        sys.stdout.write("{}")
         raise SystemExit(0)

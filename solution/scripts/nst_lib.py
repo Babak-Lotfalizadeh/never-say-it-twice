@@ -71,7 +71,50 @@ def project_root(cwd: str | Path | None = None) -> Path:
     env = os.environ.get("CLAUDE_PROJECT_DIR")
     if env:
         return Path(env).resolve()
-    return Path(cwd or os.getcwd()).resolve()
+    if cwd:
+        return Path(cwd).resolve()
+    return Path(os.getcwd()).resolve()
+
+
+def project_root_from_hook(data: dict[str, Any] | None = None) -> Path:
+    """Prefer CLAUDE_PROJECT_DIR; fall back to hook JSON cwd; then process cwd."""
+    data = data or {}
+    env = os.environ.get("CLAUDE_PROJECT_DIR")
+    if env:
+        return Path(env).resolve()
+    hook_cwd = data.get("cwd") or data.get("working_directory")
+    if hook_cwd:
+        return Path(str(hook_cwd)).resolve()
+    return Path(os.getcwd()).resolve()
+
+
+def as_str_list(value: Any) -> list[str]:
+    """Coerce YAML scalars/lists into a clean list of strings (never char-lists)."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        text = value.strip()
+        return [text] if text else []
+    if isinstance(value, list):
+        out: list[str] = []
+        for item in value:
+            if item is None:
+                continue
+            text = str(item).strip()
+            if text:
+                out.append(text)
+        return out
+    text = str(value).strip()
+    return [text] if text else []
+
+
+def safe_int(value: Any, default: int) -> int:
+    try:
+        if value is None or value is False:
+            return default
+        return int(value)
+    except (TypeError, ValueError):
+        return default
 
 
 def memory_root(root: Path | None = None) -> Path:
@@ -147,13 +190,24 @@ def new_id(prefix: str, title: str) -> str:
 
 
 def parse_frontmatter(text: str) -> tuple[dict[str, Any], str]:
+    if text.startswith("\ufeff"):
+        text = text.lstrip("\ufeff")
+    if text.startswith("---\r\n"):
+        text = "---\n" + text[5:]
     if not text.startswith("---\n"):
         return {}, text
     end = text.find("\n---\n", 4)
     if end < 0:
-        return {}, text
-    raw = text[4:end]
-    body = text[end + 5 :]
+        # Closing fence at EOF: "\n---" with optional CR.
+        m = re.search(r"\n---\r?$", text[4:], re.M)
+        if not m:
+            return {}, text
+        end = 4 + m.start()
+        raw = text[4:end]
+        body = ""
+    else:
+        raw = text[4:end]
+        body = text[end + 5 :]
     meta: dict[str, Any] = {}
     key: str | None = None
     list_key: str | None = None
@@ -298,7 +352,9 @@ class MemoryItem:
     source: str = "explicit"
     enforce: bool = False
     block_after: int = 2
-    match_tools: list[str] = field(default_factory=lambda: ["Edit", "Write", "Bash"])
+    match_tools: list[str] = field(
+        default_factory=lambda: ["Edit", "Write", "MultiEdit", "Bash"]
+    )
     bash_patterns: list[str] = field(default_factory=list)
     tags: list[str] = field(default_factory=list)
     supersedes: str | None = None
@@ -342,28 +398,39 @@ class MemoryItem:
     @classmethod
     def from_file(cls, path: Path) -> "MemoryItem":
         text = path.read_text(encoding="utf-8")
+        if not text.lstrip().startswith("---"):
+            raise ValueError(f"missing YAML frontmatter: {path.name}")
         meta, body = parse_frontmatter(text)
+        if not meta:
+            raise ValueError(f"empty YAML frontmatter: {path.name}")
+        if not (meta.get("id") or meta.get("title") or meta.get("kind")):
+            raise ValueError(f"memory frontmatter lacks id/title/kind: {path.name}")
         match = meta.get("match") or {}
         if not isinstance(match, dict):
             match = {}
+        tools = as_str_list(match.get("tools")) or ["Edit", "Write", "MultiEdit", "Bash"]
+        # Older files may omit MultiEdit; keep Edit/Write enforcement covering it.
+        if "Edit" in tools or "Write" in tools:
+            if "MultiEdit" not in tools:
+                tools = list(tools) + ["MultiEdit"]
         return cls(
             id=str(meta.get("id") or path.stem),
-            kind=str(meta.get("kind") or ("lesson" if "lessons" in str(path) else "decision")),
+            kind=str(meta.get("kind") or ("lesson" if "lessons" in path.parts else "decision")),
             title=str(meta.get("title") or path.stem),
             why=str(meta.get("why") or ""),
             who=str(meta.get("who") or "user"),
             when=str(meta.get("when") or ""),
-            scope=list(meta.get("scope") or []),
+            scope=as_str_list(meta.get("scope")),
             until=meta.get("until"),
-            until_files_missing=list(meta.get("until_files_missing") or []),
+            until_files_missing=as_str_list(meta.get("until_files_missing")),
             until_branch_merged=meta.get("until_branch_merged"),
             status=str(meta.get("status") or "active"),
             source=str(meta.get("source") or "explicit"),
             enforce=bool(meta.get("enforce") or False),
-            block_after=int(meta.get("block_after") or 2),
-            match_tools=list(match.get("tools") or ["Edit", "Write", "Bash"]),
-            bash_patterns=list(match.get("bash_patterns") or []),
-            tags=list(meta.get("tags") or []),
+            block_after=max(1, safe_int(meta.get("block_after"), 2)),
+            match_tools=tools,
+            bash_patterns=as_str_list(match.get("bash_patterns")),
+            tags=as_str_list(meta.get("tags")),
             supersedes=meta.get("supersedes"),
             retired_reason=meta.get("retired_reason"),
             failure_signature=meta.get("failure_signature"),
@@ -689,8 +756,14 @@ def item_matches_tool(
     tool_input: dict[str, Any],
     root: Path | None = None,
 ) -> bool:
-    tools = item.match_tools or ["Edit", "Write", "Bash"]
-    if tool not in tools and not any(t.lower() == tool.lower() for t in tools):
+    tools = item.match_tools or ["Edit", "Write", "MultiEdit", "Bash"]
+    # MultiEdit is an Edit/Write family tool; treat it as covered by either.
+    aliases = {tool}
+    if tool == "MultiEdit":
+        aliases.update({"Edit", "Write", "MultiEdit"})
+    if not any(
+        t in aliases or t.lower() == tool.lower() for t in tools
+    ):
         return False
     if tool in ("Edit", "Write", "MultiEdit"):
         paths = collect_tool_paths(tool_input, root)
@@ -778,7 +851,7 @@ def remember(
         source=source,
         enforce=enforce,
         block_after=block_after,
-        match_tools=match_tools or ["Edit", "Write", "Bash"],
+        match_tools=match_tools or ["Edit", "Write", "MultiEdit", "Bash"],
         bash_patterns=bash_patterns or [],
         tags=tags or [],
         supersedes=supersedes,
@@ -830,7 +903,7 @@ def learn_lesson(
         enforce=False,
         failure_signature=failure_signature,
         body=body.strip(),
-        match_tools=["Edit", "Write", "Bash"],
+        match_tools=["Edit", "Write", "MultiEdit", "Bash"],
     )
     save_item(item, proj)
     return item

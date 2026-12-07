@@ -69,6 +69,46 @@ class NeverSayItTwiceTests(unittest.TestCase):
         )
         self.assertTrue(nst.item_matches_tool(item, "Edit", {"file_path": "src/settings/page.ts"}, self.root))
         self.assertFalse(nst.item_matches_tool(item, "Edit", {"file_path": "src/app/main.ts"}, self.root))
+        # Default match_tools must cover MultiEdit (Claude uses it often).
+        self.assertIn("MultiEdit", item.match_tools)
+        self.assertTrue(
+            nst.item_matches_tool(
+                item,
+                "MultiEdit",
+                {"edits": [{"file_path": "src/settings/page.ts"}]},
+                self.root,
+            )
+        )
+
+    def test_scope_scalar_string_not_char_list(self) -> None:
+        path = self.root / ".never-say-it-twice" / "decisions" / "hand.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            "---\n"
+            "id: d-hand\n"
+            "kind: decision\n"
+            "title: Hand scope\n"
+            "why: handwritten\n"
+            "scope: src/settings/**\n"
+            "enforce: true\n"
+            "block_after: two\n"
+            "status: active\n"
+            "---\n"
+            "note\n",
+            encoding="utf-8",
+        )
+        item = nst.MemoryItem.from_file(path)
+        self.assertEqual(item.scope, ["src/settings/**"])
+        self.assertEqual(item.block_after, 2)  # coerced from garbage
+
+    def test_skips_memory_without_frontmatter(self) -> None:
+        base = self.root / ".never-say-it-twice" / "decisions"
+        base.mkdir(parents=True, exist_ok=True)
+        (base / "notes.md").write_text("just a note\n", encoding="utf-8")
+        nst.remember("Real rule", "why", root=self.root)
+        ids = [i.id for i in nst.load_all(self.root)]
+        self.assertTrue(any(i.startswith("d-") for i in ids))
+        self.assertNotIn("notes", ids)
 
     def test_absolute_path_scope_matching(self) -> None:
         item = nst.remember(
@@ -188,7 +228,7 @@ class NeverSayItTwiceTests(unittest.TestCase):
             root=self.root,
         )
         loaded = nst.MemoryItem.from_file(item.path)
-        self.assertEqual(loaded.match_tools, ["Edit", "Write", "Bash"])
+        self.assertEqual(loaded.match_tools, ["Edit", "Write", "Bash", "MultiEdit"])
         self.assertEqual(loaded.bash_patterns, [r"rm\s+-rf\s+src/settings", r"settings"])
         self.assertTrue(loaded.enforce)
         self.assertEqual(loaded.to_meta().get("schema"), nst.SCHEMA_VERSION)
@@ -312,6 +352,41 @@ class NeverSayItTwiceTests(unittest.TestCase):
         self.assertEqual(len(active), 1)
         self.assertTrue(active[0].enforce)
         self.assertEqual(active[0].scope, ["src/settings/**"])
+
+        # Second identical remember: line must not duplicate.
+        proc2 = subprocess.run(
+            [sys.executable, str(script)],
+            input=json.dumps({"prompt": prompt}),
+            text=True,
+            capture_output=True,
+            env=env,
+            cwd=str(self.root),
+        )
+        self.assertEqual(proc2.returncode, 0, proc2.stderr)
+        ctx2 = json.loads(proc2.stdout)["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("already active", ctx2)
+        self.assertEqual(len(nst.active_items(self.root, persist=False)), 1)
+
+    def test_stop_hook_does_not_continue_conversation(self) -> None:
+        import subprocess
+
+        nst.remember("Keep", "why", root=self.root)
+        script = ROOT / "scripts" / "stop.py"
+        env = os.environ.copy()
+        env["CLAUDE_PROJECT_DIR"] = str(self.root)
+        proc = subprocess.run(
+            [sys.executable, str(script)],
+            input="{}",
+            text=True,
+            capture_output=True,
+            env=env,
+            cwd=str(self.root),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = json.loads(proc.stdout or "{}")
+        # additionalContext on Stop keeps Claude working — must stay empty.
+        self.assertEqual(out, {})
+        self.assertNotIn("additionalContext", json.dumps(out))
 
 
 if __name__ == "__main__":

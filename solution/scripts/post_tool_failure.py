@@ -10,17 +10,16 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from nst_lib import (  # noqa: E402
     extract_tool_path,
-    hook_ok_context,
     learn_lesson,
-    project_root,
+    project_root_from_hook,
     read_stdin_json,
     redact,
 )
 
 
-def summarize_error(tool: str, tool_input: dict, error: str) -> tuple[str, str, str]:
+def summarize_error(tool: str, tool_input: dict, error: str, root) -> tuple[str, str, str]:
     err = redact((error or "").strip())
-    path = extract_tool_path(tool_input) or ""
+    path = extract_tool_path(tool_input, root) or ""
     cmd = str(tool_input.get("command") or "")
     sig_src = err or cmd or tool
     # Compact signature: first meaningful line + key tokens.
@@ -53,9 +52,9 @@ def main() -> int:
     if not error and isinstance(result, dict):
         error = str(result.get("error") or result.get("stderr") or result.get("output") or "")
 
-    root = project_root()
-    title, why, sig = summarize_error(tool, tool_input, error)
-    path = extract_tool_path(tool_input)
+    root = project_root_from_hook(data)
+    title, why, sig = summarize_error(tool, tool_input, error, root)
+    path = extract_tool_path(tool_input, root)
     scope = []
     if path:
         # Scope lesson to the directory of the file, when known.

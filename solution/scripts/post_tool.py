@@ -9,15 +9,15 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from nst_lib import (  # noqa: E402
     active_items,
-    project_root,
+    project_root_from_hook,
     read_stdin_json,
     rebuild_index,
 )
 
 
 def main() -> int:
-    _ = read_stdin_json()
-    root = project_root()
+    data = read_stdin_json()
+    root = project_root_from_hook(data)
     # Touch status refresh so moved/deleted scoped paths retire or go stale.
     active_items(root, persist=True)
     rebuild_index(root)

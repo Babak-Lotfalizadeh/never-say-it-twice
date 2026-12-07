@@ -11,9 +11,10 @@ from nst_lib import (  # noqa: E402
     active_items,
     extract_tool_path,
     item_matches_tool,
-    project_root,
+    project_root_from_hook,
     read_stdin_json,
     record_violation,
+    violation_count,
 )
 
 
@@ -24,29 +25,29 @@ def main() -> int:
     if not isinstance(tool_input, dict):
         tool_input = {}
 
-    root = project_root()
+    root = project_root_from_hook(data)
     items = [i for i in active_items(root, persist=True) if i.enforce and i.kind == "decision"]
     path = extract_tool_path(tool_input, root)
+    detail = f"{tool} {path or tool_input.get('command') or ''}".strip()
 
-    # Prefer deny on the strongest (lowest remaining budget) match when several fire.
-    hits: list[tuple[int, object, str, int]] = []
+    # Match first without mutating counters, then record once for the chosen rule.
+    matched = []
     for item in items:
-        if not item_matches_tool(item, tool, tool_input, root):
-            continue
-        detail = f"{tool} {path or tool_input.get('command') or ''}".strip()
+        if item_matches_tool(item, tool, tool_input, root):
+            threshold = max(1, int(item.block_after or 2))
+            current = violation_count(item.id, root)
+            matched.append((item, threshold, current))
+
+    if matched:
+        # Prefer a rule already at/over threshold; else the closest to blocking.
+        matched.sort(key=lambda t: (0 if t[2] + 1 >= t[1] else 1, -(t[2] + 1), t[1]))
+        item, threshold, _current = matched[0]
         count = record_violation(item.id, detail, root)
-        threshold = max(1, int(item.block_after or 2))
         reason = (
             f"Never Say It Twice: breaking enforced rule {item.id} — {item.title}. "
             f"Why: {item.why}. Scope: {', '.join(item.scope) or 'project'}. "
             f"Violation {count}/{threshold}."
         )
-        hits.append((0 if count >= threshold else 1, item, reason, count))
-
-    if hits:
-        hits.sort(key=lambda h: (h[0], -h[3]))
-        _prio, item, reason, count = hits[0]
-        threshold = max(1, int(item.block_after or 2))
         if count >= threshold:
             payload = {
                 "hookSpecificOutput": {

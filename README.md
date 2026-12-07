@@ -78,7 +78,7 @@ Defined in `solution/hooks/hooks.json`:
 | `PreToolUse` (`Edit\|Write\|MultiEdit\|Bash`) | `scripts/pre_tool.py` | Remind / **deny** enforced breaks |
 | `PostToolUse` | `scripts/post_tool.py` | Refresh stale/expiry status |
 | `PostToolUseFailure` | `scripts/post_tool_failure.py` | Auto lesson stub |
-| `Stop` | `scripts/stop.py` | Reindex; remind about retire/clean |
+| `Stop` | `scripts/stop.py` | Reindex / refresh expiry only (no `additionalContext` — that would keep Claude working) |
 
 ## Skills / commands
 

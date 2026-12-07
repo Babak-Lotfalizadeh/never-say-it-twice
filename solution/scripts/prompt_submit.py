@@ -12,7 +12,8 @@ from nst_lib import (  # noqa: E402
     ensure_layout,
     format_injection,
     hook_ok_context,
-    project_root,
+    load_all,
+    project_root_from_hook,
     read_stdin_json,
     remember,
     relevant_for_prompt,
@@ -30,7 +31,7 @@ AGREE_RE = re.compile(
 def main() -> int:
     data = read_stdin_json()
     prompt = str(data.get("prompt") or data.get("user_prompt") or "")
-    root = project_root()
+    root = project_root_from_hook(data)
     ensure_layout(root)
     items = active_items(root, persist=True)
     relevant = relevant_for_prompt(items, prompt)
@@ -79,22 +80,37 @@ def main() -> int:
         title = parts[0].strip().rstrip(".")
         why = (parts[1].strip() if len(parts) > 1 else "Captured from explicit remember directive")
         if title:
-            item = remember(
-                title,
-                why,
-                who="user",
-                scope=scope,
-                until=until,
-                enforce=enforce,
-                source="prompt",
-                root=root,
-            )
-            context += (
-                f"\n\nCaptured decision {item.id}: {item.title} (why: {item.why}"
-                + (f"; scope: {', '.join(item.scope)}" if item.scope else "")
-                + ("; enforced" if item.enforce else "")
-                + ")."
-            )
+            existing = None
+            for cand in load_all(root):
+                if (
+                    cand.kind == "decision"
+                    and cand.status == "active"
+                    and cand.title.strip().lower() == title.lower()
+                ):
+                    existing = cand
+                    break
+            if existing:
+                context += (
+                    f"\n\nDecision already active as {existing.id}: {existing.title} "
+                    f"(why: {existing.why}). Not duplicating."
+                )
+            else:
+                item = remember(
+                    title,
+                    why,
+                    who="user",
+                    scope=scope,
+                    until=until,
+                    enforce=enforce,
+                    source="prompt",
+                    root=root,
+                )
+                context += (
+                    f"\n\nCaptured decision {item.id}: {item.title} (why: {item.why}"
+                    + (f"; scope: {', '.join(item.scope)}" if item.scope else "")
+                    + ("; enforced" if item.enforce else "")
+                    + ")."
+                )
 
     hook_ok_context("UserPromptSubmit", context)
     return 0
